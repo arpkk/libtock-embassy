@@ -36,6 +36,9 @@ stats = []
 # Va con `--no-default-features` (el Makefile lo agrega solo): sin
 # `embassy-time-queue-utils`, las tareas no reservan el espacio de su cola.
 relative-timer = []
+# Con `relative-timer`: `Timer::after` lee el contador al crearse en vez de
+# esperar al `flush` de la pasada. Para comparar con la lista `pending`.
+eager-now = ["relative-timer"]
 
 [[example]]
 name = "6_tormenta_lenta"
@@ -63,6 +66,18 @@ required-features = ["stats"]
 
 [[example]]
 name = "12_barrido_relativo"
+required-features = ["relative-timer", "stats"]
+
+[[example]]
+name = "13_join_relativo"
+required-features = ["relative-timer"]
+
+[[example]]
+name = "15_acaparar_510_relativo"
+required-features = ["relative-timer"]
+
+[[example]]
+name = "16_pending_relativo"
 required-features = ["relative-timer", "stats"]
 
 [dev-dependencies]

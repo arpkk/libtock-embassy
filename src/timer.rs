@@ -206,6 +206,10 @@ impl Timer {
     /// Parte `dt` en un primer tramo de 1 a [`MAX_DT`] ticks, seguido de tramos
     /// completos de [`MAX_DT`].
     fn with(reference: Option<u32>, dt: u64) -> Self {
+        // Con `eager-now`, `Timer::after` lee el contador al crearse y se cuenta
+        // desde ahí, en vez de esperar al `flush` de la pasada.
+        #[cfg(feature = "eager-now")]
+        let reference = reference.or_else(|| Some(now()));
         assert!(dt <= MAX_TICKS, "dt supera MAX_TICKS");
         let segments = dt.saturating_sub(1) / MAX_DT as u64;
         let node = Node::new();
