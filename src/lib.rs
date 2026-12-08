@@ -1,20 +1,21 @@
-// `deny` y no `forbid`: el crate es seguro salvo por tres puntos que la
-// integración con Embassy obliga y que quedan confinados a `executor` y
-// `time_driver` con un `#[allow(unsafe_code)]` explícito arriba de cada archivo
-// (`__pender`, `time_driver_impl!` y `raw::Executor::poll`).
+// `deny` y no `forbid`: el `unsafe` queda confinado a unos pocos módulos con un
+// `#[allow(unsafe_code)]` explícito arriba de cada archivo: `executor`
+// (`__pender` y `raw::Executor::poll`), `time_driver` (`time_driver_impl!`),
+// `single` (`unsafe impl Sync`) y la cola de `timer`.
 #![deny(unsafe_code)]
 #![no_std]
 
-// `embassy-executor` y el driver de tiempo piden una implementación de
-// `critical-section`. Se linkea la de `cortex-m` solo por su símbolo, así que
-// hay que referenciar el crate a mano o el linker no la trae.
+// `embassy-executor` declara `critical-section` y `source` la usa, así que hace
+// falta una implementación. Se linkea la de `cortex-m` solo por su símbolo, así
+// que hay que referenciar el crate a mano o el linker no la trae.
 //
 // Ojo con lo que significa acá: un proceso de Tock corre sin privilegios, y en
 // ARMv7-M `cpsid i` es un NOP en modo no privilegiado. O sea la sección crítica
 // termina siendo un no-op. Igual es correcta, porque un proceso de Tock es de un
 // solo hilo y el kernel "invokes upcalls only in response to Yield system calls"
 // (TRD104, sección 4.1): nada puede reentrar mientras no hagamos un yield, y
-// ninguna sección crítica de este crate hace yield adentro.
+// ninguna sección crítica de este crate hace yield adentro. Por lo mismo,
+// `timer` y `time_driver` guardan su estado en `Single`, sin sección crítica.
 //
 // Lo que NO sirve es portar esto tal cual a RISC-V: ahí la implementación
 // equivalente escribe `mstatus`, que en U-mode sí lanza un trap. Antes de
@@ -49,6 +50,7 @@ pub mod console;
 pub mod executor;
 pub mod gpio;
 pub mod leds;
+mod single;
 mod source;
 #[cfg(feature = "stats")]
 pub mod stats;

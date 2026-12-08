@@ -146,10 +146,6 @@ pub(super) struct Queue {
     dirty: bool, //true si la cabeza cambió desde la última decisión
 }
 
-// SAFETY: el proceso es de un solo hilo y la cola solo se usa dentro de
-// `critical_section::with`, así que los punteros nunca cruzan hilos.
-unsafe impl Send for Queue {}
-
 /// Acceso a un nodo enlazado.
 ///
 /// SAFETY: un nodo está en una lista solo entre su primer `poll`, cuando ya está

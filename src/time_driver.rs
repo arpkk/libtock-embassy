@@ -37,19 +37,18 @@
 //! timer en juego, la cadena no se corta más.
 #![allow(unsafe_code)] // `time_driver_impl!` expande a `#[unsafe(no_mangle)]`.
 
-use core::cell::{Cell, RefCell};
 use core::task::Waker;
 
 #[cfg(feature = "stats")]
 use core::sync::atomic::Ordering::Relaxed;
 
-use critical_section::{CriticalSection, Mutex};
 use embassy_time_driver::Driver;
 use embassy_time_queue_utils::Queue;
 use libtock_platform::subscribe::OneId;
 use libtock_platform::{ErrorCode, Syscalls, Upcall, share};
 
 use crate::runtime::TockSyscalls as S;
+use crate::single::Single;
 
 /// Driver number de la cápsula de alarma.
 pub const DRIVER_NUM: u32 = 0x0;
@@ -75,80 +74,96 @@ const MAX_DT: u64 = 1 << 30;
 const LOST_AFTER: u64 = embassy_time_driver::TICK_HZ;
 
 /// Driver de tiempo de Embassy respaldado por la cápsula de alarma de Tock.
-pub struct TockDriver {
+pub struct TockDriver(Single<State>);
+
+struct State {
     /// Cuenta de vueltas del contador de 32 bits: la parte alta de `now()`.
-    high: Mutex<Cell<u32>>,
+    high: u32,
     /// Último valor crudo leído. Sirve de detector de vuelta y de `reference`.
-    last: Mutex<Cell<u32>>,
+    last: u32,
     /// Cola de plazos, reutilizada de `embassy-time-queue-utils`.
-    queue: Mutex<RefCell<Queue>>,
+    queue: Queue,
     /// Plazo de la alarma armada en el kernel cuya upcall todavía no se atendió.
-    armed: Mutex<Cell<Option<u64>>>,
+    armed: Option<u64>,
 }
 
-embassy_time_driver::time_driver_impl!(static DRIVER: TockDriver = TockDriver {
-    high: Mutex::new(Cell::new(0)),
-    last: Mutex::new(Cell::new(0)),
-    queue: Mutex::new(RefCell::new(Queue::new())),
-    armed: Mutex::new(Cell::new(None)),
-});
+embassy_time_driver::time_driver_impl!(static DRIVER: TockDriver = TockDriver(Single::new(State {
+    high: 0,
+    last: 0,
+    queue: Queue::new(),
+    armed: None,
+})));
 
 impl Driver for TockDriver {
     fn now(&self) -> u64 {
-        critical_section::with(|cs| self.extend(cs))
+        self.0.borrow_mut().extend()
     }
 
     fn schedule_wake(&self, at: u64, waker: &Waker) {
-        critical_section::with(|cs| {
-            let mut queue = self.queue.borrow(cs).borrow_mut();
-            if !queue.schedule_wake(at, waker) {
+        let mut state = self.0.borrow_mut();
+        if !state.queue.schedule_wake(at, waker) {
+            return;
+        }
+        let now = state.extend();
+        let next = state.queue.next_expiration(now);
+        // Se re-arma solo si la alarma armada no alcanza a cubrir `next`. Si ya
+        // venció, su upcall está en cola y `on_alarm` re-arma al atenderla;
+        // re-armar ahora encolaría una upcall más por el mismo vencimiento.
+        if let Some(armed) = state.armed {
+            let pending = armed <= now && now - armed < LOST_AFTER;
+            let covers = armed > now && armed <= next.min(now + MAX_DT);
+            if pending || covers {
+                #[cfg(feature = "stats")]
+                stats::SKIPPED.fetch_add(1, Relaxed);
                 return;
             }
-            let now = self.extend(cs);
-            let mut next = queue.next_expiration(now);
-            // Se re-arma solo si la alarma armada no alcanza a cubrir `next`. Si ya
-            // venció, su upcall está en cola y `on_alarm` re-arma al atenderla;
-            // re-armar ahora encolaría una upcall más por el mismo vencimiento.
-            if let Some(armed) = self.armed.borrow(cs).get() {
-                let pending = armed <= now && now - armed < LOST_AFTER;
-                let covers = armed > now && armed <= next.min(now + MAX_DT);
-                if pending || covers {
-                    #[cfg(feature = "stats")]
-                    stats::SKIPPED.fetch_add(1, Relaxed);
-                    return;
-                }
-            }
-            while !self.set_alarm(cs, next) {
-                next = queue.next_expiration(self.extend(cs));
-            }
-        })
+        }
+        state.arm(next);
     }
 }
 
 impl TockDriver {
+    /// La "ISR". En un HAL de Embassy esto sería el handler del interrupt; acá
+    /// lo dispara la upcall de la cápsula, que corre dentro de un `yield`.
+    fn on_alarm(&self) {
+        let mut state = self.0.borrow_mut();
+        state.armed = None;
+        let now = state.extend();
+        let next = state.queue.next_expiration(now);
+        state.arm(next);
+    }
+}
+
+impl State {
     /// Lee el contador de 32 bits y lo pliega en la extensión de 64.
-    fn extend(&self, cs: CriticalSection) -> u64 {
-        let last = self.last.borrow(cs);
-        let high = self.high.borrow(cs);
+    fn extend(&mut self) -> u64 {
         // Ante un error nos quedamos con el valor cacheado: `now()` no puede
         // fallar ni retroceder. Devolver 0 se vería como una vuelta y corrompería
         // `high` para siempre.
         #[cfg(feature = "stats")]
         stats::TIME.fetch_add(1, Relaxed);
-        let raw: u32 = S::command(DRIVER_NUM, command::TIME, 0, 0)
-            .to_result()
-            .unwrap_or_else(|_: ErrorCode| last.get());
-        if raw < last.get() {
-            high.set(high.get() + 1);
+        let raw = S::command(DRIVER_NUM, command::TIME, 0, 0)
+            .to_result::<u32, ErrorCode>()
+            .unwrap_or(self.last);
+        if raw < self.last {
+            self.high += 1;
         }
-        last.set(raw);
-        ((high.get() as u64) << 32) | raw as u64
+        self.last = raw;
+        ((self.high as u64) << 32) | raw as u64
     }
 
-    /// Arma la alarma del kernel. Devuelve `false` si `at` ya pasó, en cuyo caso
-    /// quien llama tiene que volver a drenar la cola.
-    fn set_alarm(&self, cs: CriticalSection, at: u64) -> bool {
-        let now = self.extend(cs);
+    /// Arma la alarma para `next`. Si ya pasó, vuelve a drenar la cola hasta
+    /// encontrar un plazo futuro.
+    fn arm(&mut self, mut next: u64) {
+        while !self.set_alarm(next) {
+            let now = self.extend();
+            next = self.queue.next_expiration(now);
+        }
+    }
+
+    /// Arma la alarma del kernel. Devuelve `false` si `at` ya pasó.
+    fn set_alarm(&mut self, at: u64) -> bool {
+        let now = self.extend();
         // El clamp también cubre `at == u64::MAX` (cola vacía): queda un
         // keepalive pelado, que es lo que mantiene viva la cuenta de vueltas.
         let at = at.min(now + MAX_DT);
@@ -156,7 +171,7 @@ impl TockDriver {
             return false;
         }
         // `extend` acaba de refrescar `last`, así que `reference <= now`.
-        let reference = self.last.borrow(cs).get();
+        let reference = self.last;
         let dt = (at - now) as u32;
         #[cfg(feature = "stats")]
         stats::SET.fetch_add(1, Relaxed);
@@ -164,22 +179,9 @@ impl TockDriver {
             .to_result::<u32, ErrorCode>()
             .is_ok();
         if ok {
-            self.armed.borrow(cs).set(Some(at));
+            self.armed = Some(at);
         }
         ok
-    }
-
-    /// La "ISR". En un HAL de Embassy esto sería el handler del interrupt; acá
-    /// lo dispara la upcall de la cápsula, que corre dentro de un `yield`.
-    fn on_alarm(&self) {
-        critical_section::with(|cs| {
-            self.armed.borrow(cs).set(None);
-            let mut queue = self.queue.borrow(cs).borrow_mut();
-            let mut next = queue.next_expiration(self.extend(cs));
-            while !self.set_alarm(cs, next) {
-                next = queue.next_expiration(self.extend(cs));
-            }
-        })
     }
 }
 

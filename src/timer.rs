@@ -24,7 +24,6 @@
 
 mod queue;
 
-use core::cell::RefCell;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -33,12 +32,12 @@ use core::task::{Context, Poll};
 #[cfg(feature = "stats")]
 use core::sync::atomic::Ordering::Relaxed;
 
-use critical_section::Mutex;
 use libtock_platform::subscribe::OneId;
 use libtock_platform::{ErrorCode, Syscalls, Upcall, share};
 
 use crate::Never;
 use crate::runtime::TockSyscalls as S;
+use crate::single::Single;
 use crate::source::DetectSteal;
 use queue::{Action, Armed, Link, Node, Queue};
 
@@ -66,7 +65,7 @@ pub const MAX_TICKS: u64 = (MAX_DT as u64) << 32;
 
 static HZ: AtomicU32 = AtomicU32::new(0);
 
-static QUEUE: Mutex<RefCell<Queue>> = Mutex::new(RefCell::new(Queue::new()));
+static QUEUE: Single<Queue> = Single::new(Queue::new());
 
 /// Frecuencia del contador en Hz (`command 1`). Se lee una vez y queda guardada.
 pub fn frequency() -> u32 {
@@ -85,7 +84,7 @@ pub fn frequency() -> u32 {
 /// sirve a la cola como hora conocida.
 pub fn now() -> u32 {
     let now = read();
-    critical_section::with(|cs| QUEUE.borrow_ref_mut(cs).advance(now));
+    QUEUE.borrow_mut().advance(now);
     now
 }
 
@@ -122,42 +121,40 @@ fn ticks(value: u32, per_second: u64) -> u32 {
 /// El executor la llama antes de cada `yield`. Es la única que lee el contador
 /// para los `Timer::after` nuevos y la única que arma la alarma.
 pub(crate) fn flush() { // lee la hora una vez para los timers nuevos y decide la alarma
-    critical_section::with(|cs| {
-        let mut queue = QUEUE.borrow_ref_mut(cs);
-        if queue.has_pending() {
-            queue.flush_pending(read()); //read hace cmd2 
+    let mut queue = QUEUE.borrow_mut();
+    if queue.has_pending() {
+        queue.flush_pending(read()); //read hace cmd2 
+    }
+    match queue.decide(frequency()) {
+        Action::Nothing => {}
+        Action::Skip => {
+            #[cfg(feature = "stats")]
+            stats::SKIPPED.fetch_add(1, Relaxed);
         }
-        match queue.decide(frequency()) {
-            Action::Nothing => {}
-            Action::Skip => {
-                #[cfg(feature = "stats")]
-                stats::SKIPPED.fetch_add(1, Relaxed);
-            }
-            Action::Arm { reference, dt } => {
-                #[cfg(feature = "stats")]
-                stats::SET.fetch_add(1, Relaxed);
-                // Con `reference` explícita no importa cuánto pasó desde la última
-                // hora conocida: si el plazo ya venció, la cápsula encola la upcall
-                // en esta misma syscall.
-                let expiration = S::command(DRIVER_NUM, command::SET_ABSOLUTE, reference, dt) //cmd 6
-                    .to_result::<u32, ErrorCode>()
-                    .expect("no se pudo armar la alarma");
-                queue.set_armed(Some(Armed {
-                    reference,
-                    dt,
-                    expiration,
-                }));
-            }
-            Action::Stop => {
-                #[cfg(feature = "stats")]
-                stats::SET.fetch_add(1, Relaxed);
-                // Falla con `ALREADY` si venció entretanto; su upcall llega igual
-                // y la cola la reconoce como vieja.
-                let _ = S::command(DRIVER_NUM, command::STOP, 0, 0).to_result::<(), ErrorCode>();
-                queue.set_armed(None);
-            }
+        Action::Arm { reference, dt } => {
+            #[cfg(feature = "stats")]
+            stats::SET.fetch_add(1, Relaxed);
+            // Con `reference` explícita no importa cuánto pasó desde la última
+            // hora conocida: si el plazo ya venció, la cápsula encola la upcall
+            // en esta misma syscall.
+            let expiration = S::command(DRIVER_NUM, command::SET_ABSOLUTE, reference, dt) //cmd 6
+                .to_result::<u32, ErrorCode>()
+                .expect("no se pudo armar la alarma");
+            queue.set_armed(Some(Armed {
+                reference,
+                dt,
+                expiration,
+            }));
         }
-    })
+        Action::Stop => {
+            #[cfg(feature = "stats")]
+            stats::SET.fetch_add(1, Relaxed);
+            // Falla con `ALREADY` si venció entretanto; su upcall llega igual
+            // y la cola la reconoce como vieja.
+            let _ = S::command(DRIVER_NUM, command::STOP, 0, 0).to_result::<(), ErrorCode>();
+            queue.set_armed(None);
+        }
+    }
 }
 
 /// Espera hasta que pasen `dt` ticks desde `reference`.
@@ -224,39 +221,37 @@ impl Future for Timer {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         // Basta una referencia compartida: el nodo solo tiene `Cell`s.
         let this = self.into_ref().get_ref();
-        critical_section::with(|cs| {
-            let mut queue = QUEUE.borrow_ref_mut(cs);
-            match this.node.link() {
-                Link::Idle => {
-                    this.node.register(cx.waker()); //clona waker a node.waker
-                    let waiting = match this.reference {
-                        _ if this.dt == 0 => false,
-                        None => {
-                            queue.push_pending(&this.node, this.dt); //copia dt a node.delta y se marca pendiente
-                            true
-                        }
-                        Some(reference) => queue.insert(&this.node, reference, this.dt),
-                    };
-                    if !waiting {
-                        this.node.set_fired();
-                        cx.waker().wake_by_ref();
+        let mut queue = QUEUE.borrow_mut();
+        match this.node.link() {
+            Link::Idle => {
+                this.node.register(cx.waker()); //clona waker a node.waker
+                let waiting = match this.reference {
+                    _ if this.dt == 0 => false,
+                    None => {
+                        queue.push_pending(&this.node, this.dt); //copia dt a node.delta y se marca pendiente
+                        true
                     }
-                    Poll::Pending
+                    Some(reference) => queue.insert(&this.node, reference, this.dt),
+                };
+                if !waiting {
+                    this.node.set_fired();
+                    cx.waker().wake_by_ref();
                 }
-                Link::Pending | Link::Linked => {
-                    this.node.register(cx.waker());
-                    Poll::Pending
-                }
-                Link::Fired => Poll::Ready(()),
+                Poll::Pending
             }
-        })
+            Link::Pending | Link::Linked => {
+                this.node.register(cx.waker());
+                Poll::Pending
+            }
+            Link::Fired => Poll::Ready(()),
+        }
     }
 }
 
 impl Drop for Timer {
     fn drop(&mut self) {
         if matches!(self.node.link(), Link::Pending | Link::Linked) {
-            critical_section::with(|cs| QUEUE.borrow_ref_mut(cs).remove(&self.node));
+            QUEUE.borrow_mut().remove(&self.node);
         }
     }
 }
@@ -272,11 +267,9 @@ impl Upcall<OneId<DRIVER_NUM, SUBSCRIBE_ALARM>> for AlarmUpcall {
     fn upcall(&self, now: u32, expiration: u32, _: u32) {
         #[cfg(feature = "stats")]
         stats::UPCALLS.fetch_add(1, Relaxed);
-        critical_section::with(|cs| {
-            let mut queue = QUEUE.borrow_ref_mut(cs);
-            let now = if queue.is_current(now) { now } else { read() };
-            queue.on_upcall(now, expiration);
-        })
+        let mut queue = QUEUE.borrow_mut();
+        let now = if queue.is_current(now) { now } else { read() };
+        queue.on_upcall(now, expiration);
     }
 }
 
